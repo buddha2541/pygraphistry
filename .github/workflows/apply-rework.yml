@@ -26,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ inputs.branch_name }}
-      - name: Reset four files to upstream develop and apply rework patch
+      - name: Reset files to upstream develop and apply rework patch
         env:
           PATCH_URL: ${{ inputs.patch_url }}
           BRANCH_NAME: ${{ inputs.branch_name }}
@@ -39,8 +39,23 @@ jobs:
           git checkout FETCH_HEAD -- CHANGELOG.md bin/test-polars.sh graphistry/tests/compute/gfql/routes/switch.py
           git rm -f --ignore-unmatch graphistry/tests/compute/gfql/test_routes_off_cypher_fast_lazy_routes.py
           curl -sL "$PATCH_URL" -o /tmp/fix-rebased.patch
-          git apply --check /tmp/fix-rebased.patch
-          git apply /tmp/fix-rebased.patch
+          git apply --check --exclude=CHANGELOG.md /tmp/fix-rebased.patch
+          git apply --exclude=CHANGELOG.md /tmp/fix-rebased.patch
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("CHANGELOG.md")
+          lines = p.read_text().split("\n")
+          entry = '- **GFQL test route switch `routes_off(["cypher-fast"])`** (#2990): the switch now also disables the fast routes the dispatcher imports at call time (lazy seeded two-hop, lazy converging two-hop, seeded three-hop, lazy hop rows), so fast-vs-general comparisons in tests actually exercise the general path for those routes.'
+          assert not any('#2990' in ln and 'routes_off' in ln for ln in lines), 'changelog entry already present'
+          dev = lines.index('## [Development]')
+          fixed = lines.index('### Fixed', dev)
+          at = fixed + 1
+          if lines[at] == '':
+              lines[at:at] = [entry, '']
+          else:
+              lines[at:at] = ['', entry, '']
+          p.write_text("\n".join(lines))
+          PY
           git add -A
           git status --short
           git diff --cached --stat
