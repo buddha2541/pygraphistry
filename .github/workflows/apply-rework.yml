@@ -1,0 +1,47 @@
+name: Apply rework patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_url:
+        description: 'Raw patch URL'
+        required: true
+      branch_name:
+        description: 'Existing PR branch to update'
+        required: true
+      base_sha:
+        description: 'Upstream develop commit SHA'
+        required: true
+      commit_msg:
+        description: 'Commit message'
+        required: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.branch_name }}
+      - name: Reset four files to upstream develop and apply rework patch
+        env:
+          PATCH_URL: ${{ inputs.patch_url }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          COMMIT_MSG: ${{ inputs.commit_msg }}
+        run: |
+          git config user.name "buddha2541"
+          git config user.email "139111522+buddha2541@users.noreply.github.com"
+          git fetch https://github.com/graphistry/pygraphistry.git develop
+          git checkout FETCH_HEAD -- CHANGELOG.md bin/test-polars.sh graphistry/tests/compute/gfql/routes/switch.py graphistry/tests/compute/gfql/test_routes_off_cypher_fast_lazy_routes.py
+          curl -sL "$PATCH_URL" -o /tmp/fix-rebased.patch
+          git apply --check /tmp/fix-rebased.patch
+          git apply /tmp/fix-rebased.patch
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "$COMMIT_MSG"
+          git push origin "$BRANCH_NAME"
