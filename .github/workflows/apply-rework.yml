@@ -36,7 +36,8 @@ jobs:
           git config user.name "buddha2541"
           git config user.email "139111522+buddha2541@users.noreply.github.com"
           git fetch https://github.com/graphistry/pygraphistry.git develop
-          git checkout FETCH_HEAD -- CHANGELOG.md bin/test-polars.sh graphistry/tests/compute/gfql/routes/switch.py graphistry/tests/compute/gfql/test_routes_off_cypher_fast_lazy_routes.py
+          git checkout FETCH_HEAD -- CHANGELOG.md bin/test-polars.sh graphistry/tests/compute/gfql/routes/switch.py
+          git rm -f --ignore-unmatch graphistry/tests/compute/gfql/test_routes_off_cypher_fast_lazy_routes.py
           curl -sL "$PATCH_URL" -o /tmp/fix-rebased.patch
           git apply --check /tmp/fix-rebased.patch
           git apply /tmp/fix-rebased.patch
