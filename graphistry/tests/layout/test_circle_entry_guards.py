@@ -1,5 +1,6 @@
 """Entry guards for circle_layout: edge-only graphs, missing positions, duplicate
 bounding_box partition keys, null partition keys (#1968)."""
+from graphistry.tests.gpu_lanes import CUDF_LANE
 
 import os
 
@@ -72,6 +73,52 @@ def test_unique_bounding_box_partition_keys_still_work() -> None:
     assert not g._nodes['x'].isna().any()
 
 
+def test_partitioned_bounding_box_with_colliding_node_columns() -> None:
+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)
+    colliding_nodes = PARTITIONED_NODES.assign(
+        cx=[999., 998., 997., 996.],
+        cy=[-1., -2., -3., -4.],
+        w=[50., 51., 52., 53.],
+        h=[60., 61., 62., 63.],
+    )
+    g = (
+        graphistry
+        .edges(PARTITIONED_EDGES, 's', 'd')
+        .nodes(colliding_nodes, 'id')
+        .circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)
+    )
+    assert len(g._nodes) == 4
+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])
+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])
+    for col in ('cx', 'cy', 'w', 'h'):
+        pd.testing.assert_series_equal(g._nodes[col], colliding_nodes[col])
+
+
+@pytest.mark.parametrize('partition_col', ['cx', 'cy', 'w', 'h'])
+def test_partitioned_bounding_box_with_colliding_partition_by(partition_col: str) -> None:
+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)
+    nodes = PARTITIONED_NODES.rename(columns={'p': partition_col})
+    g = (
+        graphistry
+        .edges(PARTITIONED_EDGES, 's', 'd')
+        .nodes(nodes, 'id')
+        .circle_layout(partition_by=partition_col, bounding_box=BOUNDING_BOX_AB)
+    )
+    assert len(g._nodes) == 4
+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])
+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])
+    pd.testing.assert_series_equal(g._nodes[partition_col], nodes[partition_col])
+
+
+def test_partitioned_bounding_box_with_colliding_index_name() -> None:
+    baseline = _partitioned_graph().circle_layout(partition_by='p', bounding_box=BOUNDING_BOX_AB)
+    bb = BOUNDING_BOX_AB.set_index('partition_key', drop=False)
+    g = _partitioned_graph().circle_layout(partition_by='p', bounding_box=bb)
+    assert len(g._nodes) == 4
+    pd.testing.assert_series_equal(g._nodes['x'], baseline._nodes['x'])
+    pd.testing.assert_series_equal(g._nodes['y'], baseline._nodes['y'])
+
+
 def test_duplicate_bounding_box_partition_keys_of_mixed_sortability_still_name_the_keys() -> None:
     bb = pd.DataFrame({
         'partition_key': ['a', 'a', 1, 1],
@@ -109,7 +156,7 @@ def test_bounding_box_without_extent_columns_raises_value_error() -> None:
 
 
 @pytest.mark.skipif(
-    not ("TEST_CUDF" in os.environ and os.environ["TEST_CUDF"] == "1"),
+    not (CUDF_LANE),
     reason="cudf tests need TEST_CUDF=1")
 @pytest.mark.parametrize('partitioned', [False, True])
 def test_cudf_positions_match_pandas(partitioned: bool) -> None:
@@ -139,7 +186,7 @@ def test_cudf_positions_match_pandas(partitioned: bool) -> None:
 
 
 @pytest.mark.skipif(
-    not ("TEST_CUDF" in os.environ and os.environ["TEST_CUDF"] == "1"),
+    not (CUDF_LANE),
     reason="cudf tests need TEST_CUDF=1")
 def test_cudf_duplicate_bounding_box_partition_keys_raise_value_error() -> None:
     import cudf
@@ -161,7 +208,7 @@ def test_cudf_duplicate_bounding_box_partition_keys_raise_value_error() -> None:
 
 
 @pytest.mark.skipif(
-    not ("TEST_CUDF" in os.environ and os.environ["TEST_CUDF"] == "1"),
+    not (CUDF_LANE),
     reason="cudf tests need TEST_CUDF=1")
 def test_cudf_duplicate_bounding_box_partition_keys_of_mixed_sortability_still_name_the_keys() -> None:
     import cudf
@@ -183,7 +230,7 @@ def test_cudf_duplicate_bounding_box_partition_keys_of_mixed_sortability_still_n
 
 
 @pytest.mark.skipif(
-    not ("TEST_CUDF" in os.environ and os.environ["TEST_CUDF"] == "1"),
+    not (CUDF_LANE),
     reason="cudf tests need TEST_CUDF=1")
 def test_cudf_edge_only_graph_materializes_nodes() -> None:
     import cudf
@@ -195,7 +242,7 @@ def test_cudf_edge_only_graph_materializes_nodes() -> None:
 
 
 @pytest.mark.skipif(
-    not ("TEST_CUDF" in os.environ and os.environ["TEST_CUDF"] == "1"),
+    not (CUDF_LANE),
     reason="cudf tests need TEST_CUDF=1")
 def test_cudf_null_partition_key_names_the_partition_column() -> None:
     import cudf

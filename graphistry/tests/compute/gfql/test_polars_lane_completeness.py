@@ -41,16 +41,36 @@ SELF = "graphistry/tests/compute/gfql/test_polars_lane_completeness.py"
 # Modules that mention polars but are NOT polars-gated, each with the reason. A new entry
 # here is a deliberate, reviewable statement -- which is the point of the guard.
 NOT_POLARS_GATED: Dict[str, str] = {
+    "graphistry/tests/test_check_gfql_script.py": (
+        "standalone check-gfql subprocess contract test; it stubs the Polars runner and uses "
+        "a local import stub only for the script preflight, without exercising the Polars engine"
+    ),
     "graphistry/tests/test_pandas_without_polars.py": (
         "the ANTI-polars pin: a subprocess hard-blocks the polars import and asserts the "
         "pandas engine works without ever importing it -- running it in the polars lane "
         "would prove nothing the minimal lanes don't already prove"
+    ),
+    "graphistry/tests/compute/gfql/test_optional_polars.py": (
+        "anti-polars pin: subprocesses make the polars import fail, then run pandas GFQL, policy statistics "
+        "and static plots; the core and minimal lanes are where it belongs"
     ),
     "graphistry/tests/compute/gfql/cypher/test_row_pushdown.py": (
         "single engine-agnostic to_pandas() branch; every test runs on the pandas lane"
     ),
     "graphistry/tests/test_compute_filter_by_dict.py": (
         "pandas oracle only; the sentence naming polars is a docstring cross-reference"
+    ),
+    "graphistry/tests/compute/gfql/test_no_runtime_asserts.py": (
+        "static AST scan for assert statements; polars appears only in the scanned file paths, "
+        "and the polars engine checks run in lazy/engine/polars/test_runtime_binding_checks.py"
+    ),
+    "graphistry/tests/test_ci_workflow_deps.py": (
+        "static parser test over .github/workflows/ci.yml job dependencies only; "
+        "it mentions the test-polars job name and never imports or exercises Polars"
+    ),
+    "graphistry/tests/test_ci_gpu_gate_audit.py": (
+        "static AST audit of environment-switch policy only; it imports no Polars runtime "
+        "and exercises no Polars engine"
     ),
     "graphistry/tests/compute/gfql/cypher/test_expr_const_fold.py": (
         "engine-free: parse -> fold -> render text assertions only, no frame is ever built; "
@@ -68,6 +88,16 @@ NOT_POLARS_GATED: Dict[str, str] = {
         "remote preflight contract only: 'polars' and 'polars-gpu' are plain engine strings "
         "that must be rejected before upload or POST; the module imports no polars runtime "
         "and builds no polars frame, so every test runs in the ordinary core lanes"
+    ),
+    "graphistry/tests/test_hypergraph.py": (
+        "hypergraph() has no Polars engine: 'polars' and 'polars-gpu' are plain engine strings "
+        "that must be rejected before any work; the module imports no polars runtime and builds "
+        "no polars frame, so every test runs in the ordinary core lanes"
+    ),
+    "graphistry/tests/test_check_paired_distributions.py": (
+        "packaging metadata validator only: 'polars' appears strictly as a literal extra name "
+        "in synthetic METADATA/Requires-Dist fixture strings; the module imports no polars "
+        "runtime and runs in the ordinary core lanes"
     ),
     "graphistry/tests/compute/gfql/index/test_index_gpu_edge_match.py": (
         "cudf/GPU-gated (module-level importorskip('cudf') + skipif no GPU), not polars-gated; "
@@ -221,3 +251,4 @@ def test_exemption_reasons_are_substantive(rel: str) -> None:
     """An empty or placeholder reason would re-open the hole under the guard's own cover."""
     reason = NOT_POLARS_GATED[rel]
     assert len(reason) >= 40, f"exemption for {rel} needs a real reason, got {reason!r}"
+

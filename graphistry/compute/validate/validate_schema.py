@@ -5,7 +5,7 @@ from typing_extensions import Literal
 import pandas as pd
 from graphistry.Plottable import Plottable
 from graphistry.compute.ast import ASTObject, ASTNode, ASTEdge, ASTCall
-from graphistry.compute.filter_by_dict import resolve_filter_column, _is_numeric_dtype_safe, _is_string_dtype_safe
+from graphistry.compute.filter_by_dict import resolve_filter_column, type_flag_columns, _is_numeric_dtype_safe, _is_string_dtype_safe
 
 if TYPE_CHECKING:
     from graphistry.compute.chain import Chain
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError, GFQLValidationError
 from graphistry.compute.predicates.ASTPredicate import ASTPredicate
 from graphistry.compute.predicates.numeric import NumericASTPredicate, Between
-from graphistry.compute.predicates.str import Contains, Startswith, Endswith, Match, Fullmatch
+from graphistry.compute.predicates.str import AlwaysNull, Contains, Startswith, Endswith, Match, Fullmatch, string_predicate_raises_on_nonstring
 
 _ROW_TABLE_SCHEMA_CALLS = {"select", "with_", "return_", "unwind", "group_by"}
 
@@ -228,7 +228,17 @@ def _validate_filter_dict(
     from graphistry.compute.gfql.strictness import absent_filter_key_is_lenient
 
     errors = []
+
     for col, val in filter_dict.items():
+        if col == "type":
+            try:
+                if type_flag_columns(columns, val, context=f"{context} dataframe"):
+                    continue
+            except GFQLSchemaError as flag_error:
+                if collect_all:
+                    errors.append(flag_error)
+                    continue
+                raise
         try:
             try:
                 resolved_col, resolved_val = resolve_filter_column(df, col, val)
@@ -317,7 +327,9 @@ def _validate_filter_dict(
                     else:
                         raise error
 
-                if isinstance(resolved_val, (Contains, Startswith, Endswith, Match, Fullmatch)) and not _is_string_dtype_safe(col_dtype):
+                if isinstance(resolved_val, AlwaysNull):
+                    continue
+                if string_predicate_raises_on_nonstring(resolved_val) and not _is_string_dtype_safe(col_dtype):
                     error = GFQLSchemaError(
                         ErrorCode.E302,
                         f'Type mismatch: string predicate used on non-string {context} column "{resolved_col}"',

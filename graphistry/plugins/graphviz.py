@@ -27,6 +27,8 @@ def g_to_pgv(
     include_positions: bool = False
 ) -> AGraph:
 
+    from graphistry.compute.lazy_frames import with_eager_frames
+    g = with_eager_frames(g)
     assert g._nodes is not None
     assert g._edges is not None
 
@@ -73,7 +75,7 @@ def g_to_pgv(
             pos_cols = (x_col, y_col)
 
     nodes_pdf = ensure_pandas(g._nodes)
-    for _, row in nodes_pdf.iterrows():
+    for row in nodes_pdf.to_dict("records"):
         attrs = {c: row[c] for c in node_attr_cols if row[c] is not None}
         if pos_cols is not None:
             attrs['pos'] = f"{row[pos_cols[0]]},{row[pos_cols[1]]}"
@@ -93,7 +95,7 @@ def g_to_pgv(
                 raise ValueError(f"Unsanitary edge_attr {d} is not allowed")
 
     edges_pdf = ensure_pandas(g._edges)
-    for _, row in edges_pdf.iterrows():
+    for row in edges_pdf.to_dict("records"):
         graph.add_edge(
             row[src_col],
             row[dst_col],
@@ -112,7 +114,9 @@ def g_with_pgv_layout(g: Plottable, graph: AGraph) -> Plottable:
         x, y = float(pos[0]), float(pos[1])
         node_positions.append({g._node: str(node), 'x': x, 'y': y})
     positions_df = pd.DataFrame(node_positions)
-    g_nodes_pdf = ensure_pandas(g._nodes)
+    # Drop earlier positions, else the merge suffixes both sets into x_x/x_y and y_x/y_y
+    earlier_positions = [c for c in ('x', 'y') if c != g._node]
+    g_nodes_pdf = ensure_pandas(g._nodes).drop(columns=earlier_positions, errors='ignore')
     positions_df[g._node] = positions_df[g._node].astype(g_nodes_pdf[g._node].dtype)
     nodes_df = positions_df.merge(g_nodes_pdf, on=g._node, how='left')
 
@@ -398,14 +402,13 @@ def render_graphviz(
     g = self
     if g._edges is None:
         raise ValueError("render_graphviz requires edges to be set")
+    from graphistry.compute.lazy_frames import check_size_limits, with_eager_frames
     if g._nodes is None:
+        check_size_limits(g, None, max_edges)
         g = g.materialize_nodes()
         assert g._nodes is not None
-
-    if max_nodes is not None and len(g._nodes) > max_nodes:
-        raise ValueError(f"Graph has {len(g._nodes)} nodes; exceeds max_nodes={max_nodes}")
-    if max_edges is not None and len(g._edges) > max_edges:
-        raise ValueError(f"Graph has {len(g._edges)} edges; exceeds max_edges={max_edges}")
+    check_size_limits(g, max_nodes, max_edges)
+    g = with_eager_frames(g)
 
     if format not in FORMATS:
         raise ValueError(f"Unknown format {format}, expected one of {FORMATS}")

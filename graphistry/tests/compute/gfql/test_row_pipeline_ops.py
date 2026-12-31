@@ -1,4 +1,5 @@
 from __future__ import annotations
+from graphistry.tests.gpu_lanes import CUDF_LANE
 
 import os
 import warnings
@@ -158,7 +159,7 @@ def test_row_entity_props_format_sparse_label_columns_and_type_text() -> None:
         pytest.param(
             "cudf",
             marks=pytest.mark.skipif(
-                not (os.environ.get("TEST_CUDF") == "1"),
+                not (CUDF_LANE),
                 reason="cudf tests need TEST_CUDF=1",
             ),
             id="cudf",
@@ -1008,7 +1009,7 @@ class TestRowPipelineExecution:
             pytest.param(
                 {"id": ["a", "b"], "txt": ["x5", "yy"]},
                 "txt CONTAINS 5",
-                ["a"],
+                [],
                 id="numeric-string-rhs",
             ),
             pytest.param(
@@ -1062,9 +1063,9 @@ class TestRowPipelineExecution:
         nodes_df = pd.DataFrame({"id": ["a", "b", "c"], "txt": ["abc5", "5abc", "none"]})
 
         cases = [
-            ("txt CONTAINS (5)", ["a", "b"]),
-            ("txt STARTS WITH (5)", ["b"]),
-            ("txt ENDS WITH (5)", ["a"]),
+            ("txt CONTAINS (5)", []),
+            ("txt STARTS WITH (5)", []),
+            ("txt ENDS WITH (5)", []),
         ]
         for expr, expected_ids in cases:
             assert self._where_expr_ids(nodes_df, expr) == expected_ids
@@ -2234,6 +2235,8 @@ class TestRowPipelineSafelist:
             "name = 'rand()'",
             'name = "rand()"',
             *[f"txt {op}" for op in ["CONTAINS 5", "CONTAINS null", "CONTAINS (5)", "STARTS WITH (5)", "ENDS WITH (5)"]],
+            *[f"txt {op} rhs" for op in ["CONTAINS", "STARTS WITH", "ENDS WITH"]],  # a non-literal right operand is evaluated per row (#2374)
+            *[f"txt CONTAINS {rhs}" for rhs in ["[1,2]", "{k: 'v'}", "(rhs)"]],
             "CASE WHEN score > 1 THEN true ELSE false END",
             "CASE WHEN score > 1 THEN true END",
             "CASE score WHEN 1 THEN true ELSE false END",
@@ -2257,8 +2260,6 @@ class TestRowPipelineSafelist:
 
         invalid_exprs = [
             "rand() > 0.1",
-            *[f"txt {op} rhs" for op in ["CONTAINS", "STARTS WITH", "ENDS WITH"]],
-            *[f"txt CONTAINS {rhs}" for rhs in ["[1,2]", "{k: 'v'}", "(rhs)"]],
             "any(x IN vals WHERE x = 2",
             "any(x vals WHERE x = 2)",
             "any(x IN vals | WHERE x = 2)",
@@ -2837,3 +2838,34 @@ def test_alias_marker_mask_replaces_null_with_false(engine, values):
     assert actual.tolist() == [value is True for value in values]
     assert not actual.isna().any()
     assert actual.dtype == bool
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "MATCH (n) RETURN n.id AS id, substring(n.s, -1) AS v ORDER BY id",
+        "MATCH (n) RETURN n.id AS id, substring(n.s, 0, -1) AS v ORDER BY id",
+        "MATCH (n) WHERE substring(n.s, -1) = 'o' RETURN n.id AS id",
+        "MATCH (n) WHERE substring(n.s, 0, -1) = 'hell' RETURN n.id AS id",
+    ],
+)
+def test_substring_negative_start_or_length_raises(query):
+    nodes = pd.DataFrame({"id": [1, 2], "s": ["hello", "ab"]})
+    edges = pd.DataFrame({"s": [1], "d": [2]})
+    g = _mk_graph(nodes, edges)
+    with pytest.raises(GFQLTypeError, match="substring.*non-negative"):
+        g.gfql(query, engine="pandas")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("MATCH (n) RETURN n.id AS id, substring(n.s, 0) AS v ORDER BY id", ["hello", "ab"]),
+        ("MATCH (n) RETURN n.id AS id, substring(n.s, 1, 2) AS v ORDER BY id", ["el", "b"]),
+    ],
+)
+def test_substring_non_negative_start_and_length_unchanged(query, expected):
+    nodes = pd.DataFrame({"id": [1, 2], "s": ["hello", "ab"]})
+    edges = pd.DataFrame({"s": [1], "d": [2]})
+    out = _mk_graph(nodes, edges).gfql(query, engine="pandas")
+    assert out._nodes["v"].tolist() == expected

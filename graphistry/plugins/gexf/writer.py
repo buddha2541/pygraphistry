@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Hashable, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
+import re
+import warnings
 import xml.etree.ElementTree as ET
 
 import pandas as pd
@@ -14,10 +16,22 @@ EXPORT_VERSION_CONFIG = {
 }
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 
+# Characters outside the XML 1.0 Char range; ElementTree writes them out, but no parser accepts them.
+_XML_INVALID_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 ScalarValue = Optional[Union[int, float, bool, str]]
 AttrExportDef = Dict[str, Tuple[str, str]]
 def _is_na(value: Any) -> bool:
     return value is None or (pd.api.types.is_scalar(value) and bool(pd.isna(value)))
+def _iter_rows(df: pd.DataFrame) -> Iterator[Dict[Hashable, object]]:
+    """
+    Yield each row of ``df`` as a dict keyed by column name.
+
+    Each value keeps the type of its own column, so an integer column next to a
+    float column stays integer. Rows are built one at a time.
+    """
+    columns = list(df.columns)
+    for values in df.itertuples(index=False, name=None):
+        yield dict(zip(columns, values))
 def _infer_attr_type(series: pd.Series) -> str:
     return "boolean" if pd.api.types.is_bool_dtype(series) else "integer" if pd.api.types.is_integer_dtype(series) else "float" if pd.api.types.is_float_dtype(series) else "string"
 def _format_attr_value(value: object, attr_type: str) -> Optional[str]:
@@ -87,7 +101,33 @@ def _write_attr_defs(graph_elem: ET.Element, gexf_ns: str, class_name: str, df: 
     for col, (attr_id, attr_type) in attr_defs.items():
         ET.SubElement(attrs_elem, f"{{{gexf_ns}}}attribute", attrib={"id": attr_id, "title": col, "type": attr_type})
     return attr_defs
-def _write_attvalues(elem: ET.Element, gexf_ns: str, row: pd.Series, attr_defs: AttrExportDef) -> None:
+def _xml_identifiers(root: ET.Element, gexf_ns: str) -> Set[Tuple[str, str]]:
+    ids = {("id", node.attrib["id"]) for node in root.iter(f"{{{gexf_ns}}}node")}
+    for edge in root.iter(f"{{{gexf_ns}}}edge"):
+        ids.update((("id", edge.attrib["source"]), ("id", edge.attrib["target"])))
+    for attributes in root.iter(f"{{{gexf_ns}}}attributes"):
+        ids.update((attributes.attrib["class"], column.attrib["title"]) for column in attributes)
+    return ids
+def _strip_xml_invalid_chars(root: ET.Element, gexf_ns: str) -> None:
+    dirty = [
+        elem for elem in root.iter()
+        if any(map(_XML_INVALID_CHARS.search, elem.attrib.values())) or _XML_INVALID_CHARS.search(elem.text or "")
+    ]
+    if not dirty:
+        return
+    identifiers = _xml_identifiers(root, gexf_ns)
+    removed = 0
+    for elem in dirty:
+        for key, value in elem.attrib.items():
+            elem.attrib[key], count = _XML_INVALID_CHARS.subn("", value)
+            removed += count
+        if elem.text:
+            elem.text, count = _XML_INVALID_CHARS.subn("", elem.text)
+            removed += count
+    if len(_xml_identifiers(root, gexf_ns)) != len(identifiers):
+        raise ValueError("GEXF export: node ids or column names are no longer unique after removing characters XML cannot store")
+    warnings.warn(f"GEXF export removed {removed} character(s) that XML cannot store", UserWarning, stacklevel=3)
+def _write_attvalues(elem: ET.Element, gexf_ns: str, row: Mapping[Hashable, object], attr_defs: AttrExportDef) -> None:
     if not attr_defs:
         return
     attvalues = [(attr_id, value) for col, (attr_id, attr_type) in attr_defs.items() if (value := _format_attr_value(row.get(col), attr_type)) is not None]
@@ -99,7 +139,7 @@ def _write_attvalues(elem: ET.Element, gexf_ns: str, row: pd.Series, attr_defs: 
 def _write_viz(
     elem: ET.Element,
     viz_ns: str,
-    row: pd.Series,
+    row: Mapping[Hashable, object],
     *,
     color_col: Optional[str],
     opacity_col: Optional[str],
@@ -170,9 +210,12 @@ def to_gexf(
     node_col = g._node or "id"
     _require_cols(nodes_df, [node_col], "node id")
     _require_cols(edges_df, [g._source, g._destination], "edge endpoint")
-    if nodes_df[node_col].isna().any():
+    node_ids = nodes_df[node_col]
+    if node_ids.isna().any():
         raise ValueError("GEXF export requires non-null node ids")
-    if nodes_df[node_col].duplicated().any():
+    # Validate str(scalar), the exact id text written below; astype(str) disagrees for bytes.
+    emitted_node_ids = [str(value) for value in node_ids.tolist()]
+    if node_ids.duplicated().any() or len(set(emitted_node_ids)) != len(emitted_node_ids):
         raise ValueError("GEXF export requires unique node ids")
     if edges_df[g._source].isna().any() or edges_df[g._destination].isna().any():
         raise ValueError("GEXF export requires non-null edge endpoints")
@@ -245,7 +288,7 @@ def to_gexf(
     edge_attr_defs = _write_attr_defs(graph_elem, gexf_ns, "edge", edges_df, edge_attr_cols)
 
     nodes_elem = ET.SubElement(graph_elem, f"{{{gexf_ns}}}nodes")
-    for _, row in nodes_df.iterrows():
+    for row in _iter_rows(nodes_df):
         node_attrib = {"id": str(row[node_col])}
         if node_label_col is not None:
             label_val = row.get(node_label_col)
@@ -269,8 +312,16 @@ def to_gexf(
         _write_attvalues(node_elem, gexf_ns, row, node_attr_defs)
 
     edges_elem = ET.SubElement(graph_elem, f"{{{gexf_ns}}}edges")
-    for idx, row in edges_df.iterrows():
-        edge_id = row.get(edge_id_col) if edge_id_col is not None else idx
+    index_ids: Iterable[object] = edges_df.index
+    if edge_id_col is None and not isinstance(edges_df.index, pd.RangeIndex):
+        labels = [str(label) for label in edges_df.index]
+        # Compare labels as they will appear after XML cleanup.
+        if len({_XML_INVALID_CHARS.sub("", label) for label in labels}) != len(labels):
+            index_ids = range(len(labels))
+        else:
+            index_ids = labels
+    for index_id, row in zip(index_ids, _iter_rows(edges_df)):
+        edge_id = row.get(edge_id_col) if edge_id_col is not None else index_id
         edge_attrib = {"id": str(edge_id), "source": str(row[g._source]), "target": str(row[g._destination])}
         if edge_label_col is not None:
             label_val = row.get(edge_label_col)
@@ -297,6 +348,7 @@ def to_gexf(
             )
         _write_attvalues(edge_elem, gexf_ns, row, edge_attr_defs)
 
+    _strip_xml_invalid_chars(root, gexf_ns)
     xml_str = ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
     if path is not None:
         with open(path, "w", encoding="utf-8") as f:

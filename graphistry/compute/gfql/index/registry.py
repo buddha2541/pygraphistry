@@ -302,6 +302,9 @@ class GfqlIndexRegistry:
         index = self.typed_adjacencies.get((column, value, kind))
         if index is None or index.engine != engine or index.source_ref is not edges:
             return None
+        expected = (src, dst) if kind == EDGE_OUT_ADJ else (dst, src)
+        if (index.key_col, index.other_col) != expected:
+            return None
         cols = tuple(sorted({src, dst, column}))
         if index.fingerprint != frame_fingerprint(edges, cols, engine):
             return None
@@ -522,6 +525,8 @@ class GfqlIndexRegistry:
     def without(self, kind: IndexKind) -> "GfqlIndexRegistry":
         if kind in (NODE_PROP, EDGE_PROP):
             return self.without_property("nodes" if kind == NODE_PROP else "edges")
+        if kind == NODE_TYPE_SEGMENT:
+            return self.without_node_segments()
         new = dict(self.indexes)
         new.pop(kind, None)
         typed = (
@@ -609,8 +614,9 @@ class GfqlIndexRegistry:
         typed = dict(self.typed_adjacencies)
         for (column, value, kind), index in self.typed_adjacencies.items():
             key = (column, value, kind)
+            src, dst = (index.key_col, index.other_col) if kind == EDGE_OUT_ADJ else (index.other_col, index.key_col)
             if self.get_typed_adjacency_valid(
-                column, value, kind, old_edges, index.key_col, index.other_col, index.engine,
+                column, value, kind, old_edges, src, dst, index.engine,
             ) is not index:
                 continue
             cols = tuple(index.fingerprint[1])
@@ -633,7 +639,18 @@ class GfqlIndexRegistry:
         return cast(Tuple[IndexKind, ...], tuple(sorted(self.indexes.keys())))
 
     def is_empty(self) -> bool:
-        return not self.indexes and not self.typed_adjacencies and not self.node_props and not self.edge_props and not self.col_stats and not self.node_type_segments
+        return (
+            not self.indexes
+            and not self.typed_adjacencies
+            and not self.node_type_segments
+            and not self.node_props
+            and not self.edge_props
+            and not self.col_stats
+            and not self.degrees
+            and not self.categories
+            and not self.endpoint_rows
+            and not self.temporal_text
+        )
 
     def get_valid(self, kind: IndexKind, df: DataFrameT, cols: Tuple[str, ...], engine: Engine) -> Optional[Union[AdjacencyIndex, NodeIdIndex]]:
         """Return the index for ``kind`` only if its fingerprint still matches the

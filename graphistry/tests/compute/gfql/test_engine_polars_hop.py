@@ -397,8 +397,23 @@ def test_temporal_text_traversal_matches_direct_filter(engine, unit, policy, mat
             pytest.skip("Installed cudf-polars cannot execute the configured GPU engine")
     nodes = pl.DataFrame({"id": [0, 1, 2]})
     stamp = datetime(2026, 1, 1, 12, 30, 1, 123000)
-    edges = pl.DataFrame({"s": [0, 1], "d": [1, 2], "eid": [7, 9],
-                          "time": pl.Series([stamp, stamp], dtype=pl.Datetime(unit))})
+    other = datetime(2026, 1, 2, 0, 0, 0)
+    if unit == "ns":
+        base_times = pl.Series([stamp, stamp, other], dtype=pl.Datetime("ns"))
+        ns_neighbor = (base_times.slice(0, 1).cast(pl.Int64) + 1).cast(pl.Datetime("ns"))
+        edges = pl.DataFrame({
+            "s": [0, 1, 0, 1],
+            "d": [1, 2, 2, 0],
+            "eid": [7, 9, 11, 13],
+            "time": pl.concat([base_times, ns_neighbor]),
+        })
+    else:
+        edges = pl.DataFrame({
+            "s": [0, 1, 0],
+            "d": [1, 2, 2],
+            "eid": [7, 9, 11],
+            "time": pl.Series([stamp, stamp, other], dtype=pl.Datetime(unit)),
+        })
     base = graphistry.nodes(nodes, "id").edges(edges, "s", "d").bind(edge="eid")
     indexed = base.create_index("edge_prop", column="time", engine=engine)
     indexed = with_index_policy(indexed, policy)
@@ -410,9 +425,15 @@ def test_temporal_text_traversal_matches_direct_filter(engine, unit, policy, mat
         engine=engine, index_policy=policy,
     )._nodes
     expected = [7, 9] if matches else []
-    assert direct._edges.get_column("eid").to_list() == expected
-    assert native._edges.get_column("eid").to_list() == expected
-    assert rows.get_column("eid").to_list() == expected
+    assert {
+        "direct": direct._edges.get_column("eid").to_list(),
+        "native": native._edges.get_column("eid").to_list(),
+        "cypher": rows.get_column("eid").to_list(),
+    } == {
+        "direct": expected,
+        "native": expected,
+        "cypher": expected,
+    }
     assert native._edges.schema["time"] == edges.schema["time"]
     assert native._edges.schema["eid"] == edges.schema["eid"]
     assert native._nodes.schema == nodes.schema
@@ -420,6 +441,51 @@ def test_temporal_text_traversal_matches_direct_filter(engine, unit, policy, mat
     assert nodes.equals(base._nodes)
     assert edges.equals(base._edges)
     assert edges.equals(indexed._edges)
+
+
+@pytest.mark.parametrize("engine", ["polars", "polars-gpu"])
+def test_temporal_text_traversal_where_row_pipeline(engine):
+    from datetime import datetime
+
+    if engine == "polars-gpu":
+        pytest.importorskip("cudf_polars")
+        from graphistry.compute.gfql.lazy import polars_gpu_available
+        if not polars_gpu_available():
+            pytest.skip("Installed cudf-polars cannot execute the configured GPU engine")
+    nodes = pl.DataFrame({"id": [0, 1, 2]})
+    stamp = datetime(2026, 1, 1, 12, 30, 1, 123000)
+    other = datetime(2026, 1, 2, 0, 0, 0)
+    base_times = pl.Series([stamp, stamp, other], dtype=pl.Datetime("ns"))
+    ns_neighbor = (base_times.slice(0, 1).cast(pl.Int64) + 1).cast(pl.Datetime("ns"))
+    edges = pl.DataFrame({
+        "s": [0, 1, 0, 1],
+        "d": [1, 2, 2, 0],
+        "eid": [7, 9, 11, 13],
+        "time": pl.concat([base_times, ns_neighbor]),
+    })
+    g = graphistry.nodes(nodes, "id").edges(edges, "s", "d").bind(edge="eid")
+    text = stamp.isoformat()
+    eq_rows = g.gfql(
+        f"MATCH (a)-[e]->(b) WHERE a.id >= 0 AND (e.time = '{text}' OR e.eid = 999) RETURN e.eid AS eid",
+        engine=engine,
+    )._nodes
+    inv_ge_rows = g.gfql(
+        f"MATCH (a)-[e]->(b) WHERE a.id >= 0 AND ('{text}' >= e.time OR e.eid = 999) RETURN e.eid AS eid",
+        engine=engine,
+    )._nodes
+    inv_le_rows = g.gfql(
+        f"MATCH (a)-[e]->(b) WHERE a.id >= 0 AND ('{text}' <= e.time OR e.eid = 999) RETURN e.eid AS eid",
+        engine=engine,
+    )._nodes
+    assert {
+        "eq": sorted(eq_rows.get_column("eid").to_list()),
+        "inv_ge": sorted(inv_ge_rows.get_column("eid").to_list()),
+        "inv_le": sorted(inv_le_rows.get_column("eid").to_list()),
+    } == {
+        "eq": [7, 9],
+        "inv_ge": [7, 9],
+        "inv_le": [7, 9, 11, 13],
+    }
 
 
 @pytest.mark.parametrize("engine", ["polars", "polars-gpu"])
@@ -445,3 +511,131 @@ def test_temporal_text_traversal_preserves_malformed_error(engine, policy):
         assert caught.value.code == ErrorCode.E302
         assert caught.value.context["field"] == "time"
         assert caught.value.context["value"] == "invalid-temporal"
+
+
+def _object_column_graph(ids, cells):
+    nodes = pl.DataFrame({"id": pl.Series(ids, dtype=pl.Int64), "obj": pl.Series(cells, dtype=pl.Object)})
+    return graphistry.nodes(nodes, "id").edges(pl.DataFrame({"s": [1], "d": [2]}), "s", "d")
+
+
+@pytest.mark.parametrize("value", ["a", True, 1, 1.5])
+@pytest.mark.parametrize("shape", ["node", "source", "destination"])
+def test_scalar_filter_on_object_column_raises_typed_error(shape, value):
+    from graphistry import e_forward, n
+    from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError
+
+    query = {
+        "node": [n({"obj": value})],
+        "source": [n({"obj": value}), e_forward(), n()],
+        "destination": [n(), e_forward(), n({"obj": value})],
+    }[shape]
+    g = _object_column_graph([1, 2], [object(), "a"])
+
+    with pytest.raises(GFQLSchemaError) as caught:
+        g.gfql(query, engine="polars")
+    assert caught.value.code == ErrorCode.E302
+    assert caught.value.context["field"] == "obj"
+    assert "Object" in caught.value.context["column_type"]
+
+
+def test_none_filter_on_object_column_matches_no_rows():
+    """`== None` is all-null, so no row matches, as in pandas; no error."""
+    from graphistry import n
+
+    g = _object_column_graph([1, 2], [object(), "a"])
+
+    assert g.gfql([n({"obj": None})], engine="polars")._nodes.height == 0
+
+
+@pytest.mark.parametrize("value", ["a", None, 1])
+def test_scalar_filter_on_empty_object_column_matches_no_rows(value):
+    """An empty frame (e.g. an empty wavefront) keeps the empty result."""
+    from graphistry import n
+
+    g = _object_column_graph([], [])
+
+    assert g.gfql([n({"obj": value})], engine="polars")._nodes.height == 0
+
+
+def test_contains_predicate_on_object_column_raises_typed_error():
+    from graphistry import contains, n
+    from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError
+
+    g = _object_column_graph([1, 2], [object(), "a"])
+
+    with pytest.raises(GFQLSchemaError) as caught:
+        g.gfql([n({"obj": contains("a")})], engine="polars")
+
+    assert caught.value.code == ErrorCode.E302
+    assert caught.value.context["field"] == "obj"
+    assert "Object" in caught.value.context["column_type"]
+
+
+@pytest.mark.parametrize("predicate", [
+    pytest.param(lambda: graphistry.gt(1), id="gt"),
+    pytest.param(lambda: graphistry.lt(1), id="lt"),
+    pytest.param(lambda: graphistry.between(1, 3), id="between"),
+])
+@pytest.mark.parametrize("empty", [False, True])
+def test_comparison_predicate_on_object_column(predicate, empty):
+    from graphistry import n
+    from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError
+
+    g = _object_column_graph([], []) if empty else _object_column_graph(
+        [1, 2], [object(), "a"]
+    )
+
+    if empty:
+        assert g.gfql(
+            [n({"obj": predicate()})], engine="polars"
+        )._nodes.height == 0
+    else:
+        with pytest.raises(GFQLSchemaError) as caught:
+            g.gfql([n({"obj": predicate()})], engine="polars")
+
+        assert caught.value.code == ErrorCode.E302
+        assert caught.value.context["field"] == "obj"
+        assert "Object" in caught.value.context["column_type"]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_membership_on_object_column(empty):
+    from graphistry import n, is_in
+    from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError
+
+    g = _object_column_graph([], []) if empty else _object_column_graph(
+        [1, 2], [object(), "a"]
+    )
+
+    if empty:
+        assert g.gfql([n({"obj": ["a"]})], engine="polars")._nodes.height == 0
+        assert g.gfql([n({"obj": is_in(["a"])})], engine="polars")._nodes.height == 0
+    else:
+        for value in (["a"], [1], is_in(["a"])):
+            with pytest.raises(GFQLSchemaError) as caught:
+                g.gfql([n({"obj": value})], engine="polars")
+            assert caught.value.code == ErrorCode.E302
+            assert caught.value.context["field"] == "obj"
+            assert "Object" in caught.value.context["column_type"]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_all_of_comparison_on_object_column(empty):
+    """An all_of() that wraps a comparison follows the same rule as the bare comparison."""
+    from graphistry import n
+    from graphistry.compute.exceptions import ErrorCode, GFQLSchemaError
+    from graphistry.compute.predicates.logical import all_of
+
+    g = _object_column_graph([], []) if empty else _object_column_graph(
+        [1, 2], [object(), "a"]
+    )
+    predicate = all_of(graphistry.gt(1), graphistry.lt(3))
+
+    if empty:
+        assert g.gfql([n({"obj": predicate})], engine="polars")._nodes.height == 0
+    else:
+        with pytest.raises(GFQLSchemaError) as caught:
+            g.gfql([n({"obj": predicate})], engine="polars")
+        assert caught.value.code == ErrorCode.E302
+        assert caught.value.context["field"] == "obj"
+        assert "Object" in caught.value.context["column_type"]

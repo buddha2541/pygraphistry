@@ -26,6 +26,12 @@ Where to start
   one-keyword CPU speedup; :doc:`performance` covers GPU and remote GPU.
 - **Start from known nodes**: :doc:`indexing` makes
   lookups from known nodes cost O(degree) instead of O(E).
+- **Contributing**: :doc:`/CONTRIBUTING` covers public contributions,
+  licensing, and our testing and research collaboration approach.
+
+If GFQL helps your work, star both `graphistry/gfql <https://github.com/graphistry/gfql>`_
+and `graphistry/pygraphistry <https://github.com/graphistry/pygraphistry>`_, where much of
+the GFQL core engine and active development live today.
 
 .. toctree::
    :maxdepth: 1

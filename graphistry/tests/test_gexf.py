@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 import tempfile
+import xml.etree.ElementTree as ET
 from numbers import Integral, Real
 from unittest.mock import patch
 
@@ -471,6 +472,76 @@ class TestGEXF(NoAuthTestCase):
         assert list(imported._edges["source"]) == ["left"]
         assert list(imported._edges["target"]) == ["right"]
 
+    def test_gexf_node_id_attribute_collision(self):
+        ns = "http://gexf.net/1.2draft"
+        payload = f"""<gexf xmlns="{ns}" version="1.2draft">
+          <graph mode="static">
+            <nodes>
+              <node id="a"><attvalues><attvalue for="nid" value="dup_attr"/></attvalues></node>
+              <node id="b"><attvalues><attvalue for="nid" value="dup_attr"/></attvalues></node>
+            </nodes>
+            <edges><edge source="a" target="b"/></edges>
+            <attributes class="node">
+              <attribute id="nid" title="node_id" type="string"/>
+            </attributes>
+          </graph></gexf>""".encode("utf-8")
+
+        edges, nodes, meta = gexf_reader.gexf_to_dfs(payload)
+
+        assert meta["node_col"] == "__gexf_node_id_1__"
+        assert list(nodes["__gexf_node_id_1__"]) == ["a", "b"]
+        assert list(nodes["node_id"]) == ["dup_attr", "dup_attr"]
+        assert edges.loc[0, ["source", "target"]].tolist() == ["a", "b"]
+
+    def test_gexf_node_custom_binding_does_not_rename_matching_title(self):
+        ns = "http://gexf.net/1.2draft"
+        payload = f"""<gexf xmlns="{ns}" version="1.2draft">
+          <graph mode="static">
+            <nodes>
+              <node id="a"><attvalues><attvalue for="nid" value="kept_a"/></attvalues></node>
+              <node id="b"><attvalues><attvalue for="nid" value="kept_b"/></attvalues></node>
+            </nodes>
+            <edges><edge source="a" target="b"/></edges>
+            <attributes class="node">
+              <attribute id="nid" title="node_id" type="string"/>
+            </attributes>
+          </graph></gexf>""".encode("utf-8")
+
+        _edges, nodes, meta = gexf_reader.gexf_to_dfs(payload, node_col="custom_node")
+
+        assert "node_col" not in meta
+        assert list(nodes["custom_node"]) == ["a", "b"]
+        assert list(nodes["node_id"]) == ["kept_a", "kept_b"]
+
+    def test_gexf_edge_id_attribute_collision(self):
+        ns = "http://gexf.net/1.2draft"
+        payload = f"""<gexf xmlns="{ns}" version="1.2draft">
+          <graph mode="static">
+            <nodes><node id="a"/><node id="b"/></nodes>
+            <edges><edge id="e0" source="a" target="b">
+              <attvalues><attvalue for="eid" value="kept_edge_attr"/></attvalues>
+            </edge></edges>
+            <attributes class="edge">
+              <attribute id="eid" title="edge_id" type="string"/>
+            </attributes>
+          </graph></gexf>""".encode("utf-8")
+
+        edges, _nodes, meta = gexf_reader.gexf_to_dfs(payload)
+
+        assert meta["edge_id_col"] == "__gexf_edge_id_1__"
+        assert edges.loc[0, ["__gexf_edge_id_1__", "edge_id"]].tolist() == ["e0", "kept_edge_attr"]
+
+    def test_gexf_exported_custom_node_binding_roundtrip(self):
+        nodes = pd.DataFrame({"id": ["a", "b"], "node_id": ["ext_1", "ext_1"]})
+        edges = pd.DataFrame({"source": ["a"], "target": ["b"]})
+        g = graphistry.edges(edges, "source", "target").nodes(nodes, "id")
+        xml_str = g.to_gexf(version="1.2draft")
+        imported = graphistry.gexf(xml_str.encode("utf-8"))
+
+        assert imported._node == "__gexf_node_id_1__"
+        assert list(imported._nodes["__gexf_node_id_1__"]) == ["a", "b"]
+        assert list(imported._nodes["node_id"]) == ["ext_1", "ext_1"]
+
     def test_gexf_duplicate_node_ids_rejected(self):
         ns = "http://gexf.net/1.2draft"
         payload = f"""<gexf xmlns="{ns}" version="1.2draft">
@@ -499,3 +570,190 @@ class TestGEXF(NoAuthTestCase):
             with self.subTest(version=version):
                 xml_str = g.to_gexf(version=version)
                 _assert_roundtrip_payload(graphistry.gexf(xml_str.encode("utf-8"), parse_engine="stdlib"))
+
+    def test_to_gexf_keeps_integer_values_next_to_float_columns(self):
+        nodes = pd.DataFrame({"id": [1, 2, 3], "count": [7, 8, 9], "score": [0.5, 1.5, 2.5]})
+        edges = pd.DataFrame({"s": [1, 2], "d": [2, 3], "w": [0.1, 0.2], "k": [4, 5]})
+        g = graphistry.edges(edges, "s", "d").nodes(nodes, "id")
+
+        root = ET.fromstring(g.to_gexf(version="1.2draft"))
+        ns = {"g": "http://www.gexf.net/1.2draft"}
+        assert [n.get("id") for n in root.iterfind(".//g:node", ns)] == ["1", "2", "3"]
+        assert [(e.get("source"), e.get("target")) for e in root.iterfind(".//g:edge", ns)] == [("1", "2"), ("2", "3")]
+        count_values = [
+            v.get("value")
+            for n in root.iterfind(".//g:node", ns)
+            for v in n.iterfind(".//g:attvalue[@for='0']", ns)
+        ]
+        assert count_values == ["7", "8", "9"]
+        k_values = [
+            v.get("value")
+            for e in root.iterfind(".//g:edge", ns)
+            for v in e.iterfind(".//g:attvalue[@for='1']", ns)
+        ]
+        assert k_values == ["4", "5"]
+
+    def test_to_gexf_keeps_integer_values_next_to_missing_values(self):
+        nodes = pd.DataFrame(
+            {
+                "id": [1, 2, 3],
+                "count": [7, 8, 9],
+                "score": [0.5, float("nan"), 2.5],
+                "rank": pd.array([1, None, 3], dtype="Int64"),
+            }
+        )
+        edges = pd.DataFrame({"s": [1, 2], "d": [2, 3]})
+        g = graphistry.edges(edges, "s", "d").nodes(nodes, "id")
+
+        root = ET.fromstring(g.to_gexf(version="1.2draft"))
+        ns = {"g": "http://www.gexf.net/1.2draft"}
+        assert [n.get("id") for n in root.iterfind(".//g:node", ns)] == ["1", "2", "3"]
+        node_values = [
+            {v.get("for"): v.get("value") for v in n.iterfind(".//g:attvalue", ns)}
+            for n in root.iterfind(".//g:node", ns)
+        ]
+        assert node_values == [
+            {"0": "7", "1": "0.5", "2": "1"},
+            {"0": "8"},
+            {"0": "9", "1": "2.5", "2": "3"},
+        ]
+
+
+def test_to_gexf_removes_characters_xml_cannot_store():
+    nodes = pd.DataFrame({"id": ["a", "b"], "note": ["x\x00\x0by\x1b\ufffe", "kept\t\né 😀"]})
+    edges = pd.DataFrame({"s": ["a"], "d": ["b"]})
+    g = graphistry.edges(edges, "s", "d").nodes(nodes, "id")
+
+    with pytest.warns(UserWarning, match="removed 4 character"):
+        xml = g.to_gexf()
+
+    notes = graphistry.from_gexf(io.BytesIO(xml.encode("utf-8")))._nodes["note"].tolist()
+    assert notes == ["xy", "kept\t\né 😀"]
+
+
+def test_to_gexf_rejects_node_ids_that_collide_after_removal():
+    nodes = pd.DataFrame({"id": ["a", "a\x01"]})
+    edges = pd.DataFrame({"s": ["a"], "d": ["a\x01"]})
+
+    with pytest.raises(ValueError, match="no longer unique"):
+        graphistry.edges(edges, "s", "d").nodes(nodes, "id").to_gexf()
+
+
+@pytest.mark.parametrize("nodes,edges", [
+    ({"id": ["a", "b"]}, {"s": ["b"], "d": ["a\x01"]}),
+    ({"id": ["a", "b"], "x": ["1", "1"], "x\x01": ["2", "2"]}, {"s": ["b"], "d": ["a"]}),
+])
+def test_to_gexf_rejects_endpoints_and_columns_that_collide_after_removal(nodes, edges):
+    with pytest.raises(ValueError, match="no longer unique"):
+        graphistry.edges(pd.DataFrame(edges), "s", "d").nodes(pd.DataFrame(nodes), "id").to_gexf()
+
+
+def test_to_gexf_cleans_a_node_id_and_its_edges_alike():
+    g = graphistry.edges(pd.DataFrame({"s": ["a\x01"], "d": ["b"]}), "s", "d").nodes(pd.DataFrame({"id": ["a\x01", "b"]}), "id")
+    with pytest.warns(UserWarning, match="GEXF export removed"):
+        xml = g.to_gexf()
+    out = graphistry.from_gexf(io.BytesIO(xml.encode("utf-8")))
+    assert out._nodes[out._node].tolist() == ["a", "b"]
+    assert out._edges[out._source].tolist() == ["a"]
+
+
+def _exported_edges(g):
+    root = ET.fromstring(g.to_gexf(version="1.2draft"))
+    return [(e.attrib["id"], e.attrib["source"], e.attrib["target"]) for e in root.findall(".//{*}edge")]
+
+
+@pytest.mark.parametrize("index,expected_ids", [
+    ([5, 5], ["0", "1"]),
+    ([1, "1"], ["0", "1"]),
+    ([0, 1], ["0", "1"]),
+    ([7, 3], ["7", "3"]),
+])
+def test_to_gexf_unbound_edge_ids_stay_unique(index, expected_ids):
+    nodes = pd.DataFrame({"id": ["a", "b"]})
+    edges = pd.DataFrame({"s": ["a", "b"], "d": ["b", "a"], "w": [1, 2]}, index=index)
+    g = graphistry.nodes(nodes, "id").edges(edges, "s", "d")
+
+    assert _exported_edges(g) == [(expected_ids[0], "a", "b"), (expected_ids[1], "b", "a")]
+    back = graphistry.gexf(g.to_gexf().encode("utf-8"))
+    assert back._edges[[back._source, back._destination, "w", "edge_id"]].values.tolist() == [
+        ["a", "b", 1, expected_ids[0]],
+        ["b", "a", 2, expected_ids[1]],
+    ]
+
+
+def test_to_gexf_bound_edge_ids_ignore_repeated_index():
+    nodes = pd.DataFrame({"id": ["a", "b"]})
+    edges = pd.DataFrame({"s": ["a", "b"], "d": ["b", "a"], "eid": ["e10", "e11"]}, index=[5, 5])
+    g = graphistry.nodes(nodes, "id").edges(edges, "s", "d").bind(edge="eid")
+    assert _exported_edges(g) == [("e10", "a", "b"), ("e11", "b", "a")]
+
+
+@pytest.mark.parametrize("edges_xml", ["", "<edges/>", "<edges></edges>"])
+def test_gexf_without_edges_reads_endpoint_columns(edges_xml):
+    payload = (
+        '<gexf xmlns="http://gexf.net/1.2draft" version="1.2draft"><graph mode="static">'
+        '<nodes><node id="a"/><node id="b"/></nodes>' + edges_xml + '</graph></gexf>'
+    ).encode("utf-8")
+    edges, nodes, _meta = gexf_reader.gexf_to_dfs(payload)
+    assert list(edges.columns) == ["source", "target"]
+    assert len(edges) == 0
+    assert nodes["node_id"].tolist() == ["a", "b"]
+
+
+def test_gexf_node_only_export_reads_back_and_exports_again():
+    nodes = pd.DataFrame({"id": ["a", "b"]})
+    g = graphistry.nodes(nodes, "id").edges(pd.DataFrame(columns=["s", "d"]), "s", "d")
+
+    back = graphistry.gexf(g.to_gexf(version="1.2draft").encode("utf-8"))
+    assert back._nodes[back._node].tolist() == ["a", "b"]
+    assert len(back._edges) == 0
+    again = graphistry.gexf(back.to_gexf(version="1.2draft").encode("utf-8"))
+    assert again._nodes[again._node].tolist() == ["a", "b"]
+    assert len(again._edges) == 0
+
+
+@pytest.mark.parametrize("node_ids", [[1, "1"], [b"a", "b'a'"], [1, True]])
+def test_to_gexf_rejects_node_ids_that_collide_when_serialized(tmp_path, node_ids):
+    nodes = pd.DataFrame({"id": node_ids})
+    edges = pd.DataFrame({"s": [node_ids[0]], "d": [node_ids[1]]})
+    path = tmp_path / "graph.gexf"
+    path.write_text("original", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unique node ids"):
+        graphistry.edges(edges, "s", "d").nodes(nodes, "id").to_gexf(str(path))
+
+    assert path.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize(
+    "node_ids, emitted_ids",
+    [([b"a", "a"], ["b'a'", "a"]), ([1, "2"], ["1", "2"])],
+)
+def test_to_gexf_keeps_node_ids_whose_emitted_text_differs(node_ids, emitted_ids):
+    nodes = pd.DataFrame({"id": node_ids})
+    edges = pd.DataFrame({"s": [node_ids[0]], "d": [node_ids[1]]})
+
+    xml = graphistry.edges(edges, "s", "d").nodes(nodes, "id").to_gexf()
+    out = graphistry.from_gexf(io.BytesIO(xml.encode("utf-8")))
+
+    assert out._nodes[out._node].tolist() == emitted_ids
+    assert out._edges[out._source].tolist() == [emitted_ids[0]]
+    assert out._edges[out._destination].tolist() == [emitted_ids[1]]
+
+
+def test_gexf_fallback_ids_unique_after_xml_cleanup():
+    nodes = pd.DataFrame({"id": ["a", "b"]})
+    edges = pd.DataFrame({"s": ["a", "b"], "d": ["b", "a"]}, index=["x", "x\x01"])
+    g = graphistry.nodes(nodes, "id").edges(edges, "s", "d")
+    assert _exported_edges(g) == [("0", "a", "b"), ("1", "b", "a")]
+
+
+def test_gexf_bound_edge_ids_skip_index_conversion():
+    class OpaqueLabel:
+        def __str__(self) -> str:
+            raise AssertionError("the bound edge id supplies the XML id")
+
+    nodes = pd.DataFrame({"id": ["a", "b"]})
+    edges = pd.DataFrame({"s": ["a"], "d": ["b"], "eid": ["e7"]}, index=[OpaqueLabel()])
+    g = graphistry.nodes(nodes, "id").edges(edges, "s", "d", edge="eid")
+    assert _exported_edges(g) == [("e7", "a", "b")]
